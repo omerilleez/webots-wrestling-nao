@@ -1,0 +1,7 @@
+.vscode
+*.pyc
+.flake8
+__pycache__/
+tools/results/
+worlds/_test_*
+worlds/._test_*
