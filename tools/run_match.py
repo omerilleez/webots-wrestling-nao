@@ -157,12 +157,21 @@ if __name__ == '__main__':
     ap.add_argument('--duration', type=float, default=180)
     ap.add_argument('--realtime', action='store_true')
     ap.add_argument('--render', action='store_true')
+    ap.add_argument('--watch', action='store_true',
+                    help='to watch a match: visible window, real time, no replay, window stays open at the end')
     ap.add_argument('--async', dest='sync', action='store_false', help='keep synchronization FALSE like the real runner')
     ap.add_argument('--red-pos', help='x,y,yaw or x,y,z,ax,ay,az,angle')
     ap.add_argument('--blue-pos', help='x,y,yaw')
     ap.add_argument('--webots', choices=sorted(WEBOTS_HOMES), default=DEFAULT_VERSION,
                     help='Webots version to run (default: %(default)s, the competition version)')
     a = ap.parse_args()
+    if a.watch:
+        os.environ['WRESTLING_KEEP_OPEN'] = '1'
+        STALL_TIMEOUT = 10 ** 6  # the user may pause the simulation
+        r = _run_once(a.red, a.blue, a.tag or 'watch', a.duration, True, True, a.sync,
+                      red_pos=parse_pos(a.red_pos), blue_pos=parse_pos(a.blue_pos), referee=a.referee,
+                      version=a.webots, timeout=24 * 3600)
+        sys.exit(0)
     r = run(a.red, a.blue, a.tag, a.duration, a.realtime, a.render, a.sync,
             red_pos=parse_pos(a.red_pos), blue_pos=parse_pos(a.blue_pos), referee=a.referee,
             version=a.webots)
