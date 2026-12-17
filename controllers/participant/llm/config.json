@@ -1,5 +1,5 @@
 {
-  "activation_function": "gelu",
+  "activation_function": "gelu_new",
   "architectures": [
     "GPT2LMHeadModel"
   ],

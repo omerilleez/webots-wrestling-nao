@@ -6,7 +6,9 @@ Strategy
 - stop and turn away when the ring border gets close (bottom camera), unless the opponent is
   being pushed (it then hides the border),
 - keep away from a lying opponent (do not trip on it) while it is counted down,
-- detect falls with the accelerometer and get up with the get-up motions.
+- detect falls with the accelerometer and get up with the get-up motions,
+- every 2 s a tiny language model fine-tuned on our own matches reads the situation as Turkish text and
+  chooses how to approach a standing opponent (attack, slow, wait, go around): see strategist.py.
 """
 
 import math
@@ -20,7 +22,9 @@ from controller import Robot, Motion  # noqa: E402
 
 from gait import Gait, Imu  # noqa: E402
 from vision import Vision  # noqa: E402
+from tiny_gpt2 import HERE as LLM_DIR, Tokenizer, TinyGPT2  # noqa: E402
 from commentator import Commentator  # noqa: E402
+from strategist import Strategist  # noqa: E402
 
 ARM_JOINTS = ['ShoulderPitch', 'ShoulderRoll', 'ElbowYaw', 'ElbowRoll']
 # left arm values; the right arm mirrors roll and yaw
@@ -84,7 +88,16 @@ class Wrestler(Robot):
             self.log_file = open(path, 'w')
         self.last_log = -1.0
         my_color = 'blue' if self.opponent_color == 'red' else 'red'
-        self.commentator = Commentator(my_color, self.comment)  # tiny Turkish LLM, background thread
+        try:
+            tok, model = Tokenizer(LLM_DIR), TinyGPT2(LLM_DIR)  # tiny Turkish LLM
+        except Exception as e:  # the robot also fights without its language model
+            tok = model = None
+            self.comment(f'[llm] yüklenemedi: {e!r}')
+        self.commentator = Commentator(my_color, self.comment, tok, model)  # background thread
+        self.strategist = Strategist(tok, model, path[:-4] + '.decisions.jsonl' if tag else None)
+        self.fall_times = []
+        self.opp_downs = 0
+        self.opp_was_lying = False
 
     # ------------------------------------------------------------------ helpers
     def comment(self, text):
@@ -151,11 +164,11 @@ class Wrestler(Robot):
         """Fall detected: relax every joint (lie flat) and let the body settle before a get-up motion."""
         if self.state != 'GETUP':
             self.fall_time = self.getTime()
+            self.fall_times.append(self.fall_time)
+            self.commentator.say('fall', self.fall_time)
         self.state = 'GETUP'
         self.arm_pose = None
         self.log(f'FALL {fall}', force=True)
-        if self.state != 'GETUP':
-            self.commentator.say('fall', self.getTime())
         self.fall_side = fall
         if self.motion:
             self.motion.stop()
@@ -232,6 +245,7 @@ class Wrestler(Robot):
                     self.motion = None
                     self.state = 'RUN'
                     self.recovered_at = t
+                    self.strategist.restart()
                     self.set_arms('walk')
                     self.log('back on feet', force=True)
                     self.commentator.say('getup', t)
@@ -253,6 +267,14 @@ class Wrestler(Robot):
         return None
 
     # ------------------------------------------------------------------ fighting
+    def situation(self, t, opp):
+        """What the language model gets to know, from the robot's own sensors only."""
+        return {'visible': opp is not None, 'lying': opp is not None and opp.lying,
+                'distance': opp.distance if opp else self.last_distance,
+                'bearing': opp.bearing if opp else self.last_bearing,
+                'border': self.border[0], 'recent_falls': sum(t - f < 30 for f in self.fall_times),
+                'since_up': t - self.recovered_at, 'opp_downs': self.opp_downs}
+
     def fight(self):
         t = self.getTime()
         opp = self.opponent if t - self.last_seen < 0.3 else None
@@ -262,6 +284,13 @@ class Wrestler(Robot):
         tilted = abs(self.imu.pitch) > TILTED or abs(self.imu.roll) > TILTED
         if opp is not None and opp.lying and tilted:
             opp.lying = False
+        if opp is not None:
+            self.opp_downs += opp.lying and not self.opp_was_lying
+            self.opp_was_lying = opp.lying
+        strategy, decided = self.strategist.decide(t, self.situation(t, opp))
+        if decided:
+            p = self.strategist.probs
+            self.comment(f'[karar {t:5.1f}s] {strategy}' + ('' if p is None else f' (%{100 * p.max():.0f})'))
         # walk gently for a moment after getting up
         self.amp_cap = 0.5 if t - self.recovered_at < 1.5 else 1.0
         self.gait.lean = 0.0
@@ -334,18 +363,24 @@ class Wrestler(Robot):
                 self.log(f'DOWN hold {opp}')
             return
 
-        # 4. chase and push
+        # 4. standing opponent: the strategy chosen by the language model
         radius = self._steer(opp.bearing)
-        if opp.distance < 0.55:
-            self.set_arms('push')
+        close = opp.distance < 0.55
+        self.set_arms('push' if close else 'walk')
+        if close:
             self.gait.lean = PUSH_LEAN
-            self.walk(1.0, radius=radius)
-            self.log(f'PUSH {opp}')
             self.commentator.say('push', t)
-        else:
-            self.set_arms('walk')
+        if strategy == 'bekle' and abs(opp.bearing) < 0.5:
+            self.gait.lean = 2 * PUSH_LEAN  # planted feet, weight forward: let the opponent run into us
+            self.gait.stand()
+        elif strategy == 'yavas':
+            self.walk(0.6, radius=radius)
+        elif strategy == 'dolan' and not close and abs(opp.bearing) < 0.5:
+            # diagonal steps around the opponent while turning towards it
+            self.walk(1.0, radius=radius, heading=math.copysign(math.pi / 4, opp.bearing))
+        else:  # saldir
             self.walk(1.0, radius=radius)
-            self.log(f'CHASE {opp} border={self._fmt(self.border)}')
+        self.log(f'{"PUSH" if close else "CHASE"} {strategy} {opp} border={self._fmt(self.border)}')
 
     def walk(self, amplitude, radius=None, heading=0.0):
         self.gait.walk(min(amplitude, self.amp_cap), radius=radius, heading=heading)
